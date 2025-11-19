@@ -316,7 +316,8 @@ MidiErrorState midi_begin(MidiInterface* midiHandle)
 			// Wait until uart is ready
 			__HAL_UART_CLEAR_OREFLAG(midiHandle->uartHandle);
 			while(HAL_UART_GetState(midiHandle->uartHandle) != HAL_UART_STATE_READY);
-			if(HAL_UART_Receive_IT(midiHandle->uartHandle, midiHandle->rxRawBuf, STATUS_BYTE_NUM) != HAL_OK)
+			if(HAL_UARTEx_ReceiveToIdle_DMA(midiHandle->uartHandle, midiHandle->rxRawBuf, MIDI_RAW_RX_BUF_SIZE))
+			//if(HAL_UART_Receive_IT(midiHandle->uartHandle, midiHandle->rxRawBuf, STATUS_BYTE_NUM) != HAL_OK)
 			{
 				return MidiHalError;
 			}
@@ -1106,22 +1107,17 @@ void midi_txUartHandler(MidiInterface* midiHandle)
 	return;
 }
 
-/**
-  * @brief	Handles received uart data. Data is received to the rxBuf (or FIFO buffer in FIFO mode).
-  * 			This data is only 'peeked' to determine the packet type. Once the first byte of a MIDI message has been read,
-  * 			The required number of consecutive bytes are also received in interrupt mode to the rxBuffer.
-  * 			The main application is required to call midi_read() to see if any new MIDI data has been received.
-  * 			Note that checking which UART MIDI interface was received is done in the main application.
-  * 			Note that channel matching checks are performed in the midi_read() function.
-  * @param none
-  * @retval None
-  */
-void midi_rxUartHandler(MidiInterface* midiHandle)
+void midi_rxUartHandler(MidiInterface* midiHandle, uint16_t size)
 {
 	// Store the newly read byte in the circular buffer
-	midi_ringBufferPut(&midiHandle->rxBuf, midiHandle->rxRawBuf[0]);
+	for(uint16_t i=0; i<size; i++)
+	{
+		midi_ringBufferPut(&midiHandle->rxBuf, midiHandle->rxRawBuf[i]);
+	}
+	
 	// Prepare to read the next byte
-	if(HAL_UART_Receive_IT(midiHandle->uartHandle, midiHandle->rxRawBuf, 1) != HAL_OK)
+	if(HAL_UARTEx_ReceiveToIdle_DMA(midiHandle->uartHandle, midiHandle->rxRawBuf, MIDI_RAW_RX_BUF_SIZE))
+	//if(HAL_UART_Receive_IT(midiHandle->uartHandle, midiHandle->rxRawBuf, 1) != HAL_OK)
 	{
 		HAL_Delay(1);
 		return;
