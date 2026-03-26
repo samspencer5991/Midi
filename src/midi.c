@@ -312,10 +312,13 @@ MidiErrorState midi_begin(MidiInterface* midiHandle)
 		// Set the state to waiting for the status byte
 		if(midiHandle->deviceType == UartMidi)
 		{
-			HAL_UART_AbortReceive_IT(midiHandle->uartHandle);
+			//HAL_UART_AbortReceive_IT(midiHandle->uartHandle);
+			HAL_UART_DMAStop(midiHandle->uartHandle);
 			// Wait until uart is ready
-			__HAL_UART_CLEAR_OREFLAG(midiHandle->uartHandle);
-			while(HAL_UART_GetState(midiHandle->uartHandle) != HAL_UART_STATE_READY);
+			//__HAL_UART_CLEAR_OREFLAG(midiHandle->uartHandle);
+			//while(HAL_UART_GetState(midiHandle->uartHandle) != HAL_UART_STATE_READY);
+			HAL_UART_DeInit(midiHandle->uartHandle);
+        	HAL_UART_Init(midiHandle->uartHandle);
 			if(HAL_UARTEx_ReceiveToIdle_DMA(midiHandle->uartHandle, midiHandle->rxRawBuf, MIDI_RAW_RX_BUF_SIZE))
 			//if(HAL_UART_Receive_IT(midiHandle->uartHandle, midiHandle->rxRawBuf, STATUS_BYTE_NUM) != HAL_OK)
 			{
@@ -1115,7 +1118,7 @@ void midi_rxUartHandler(MidiInterface* midiHandle, uint16_t size)
 		midi_ringBufferPut(&midiHandle->rxBuf, midiHandle->rxRawBuf[i]);
 	}
 	
-	// Prepare to read the next byte
+	// Prepare to read the next bytes
 	if(HAL_UARTEx_ReceiveToIdle_DMA(midiHandle->uartHandle, midiHandle->rxRawBuf, MIDI_RAW_RX_BUF_SIZE))
 	//if(HAL_UART_Receive_IT(midiHandle->uartHandle, midiHandle->rxRawBuf, 1) != HAL_OK)
 	{
@@ -1127,6 +1130,10 @@ void midi_rxUartHandler(MidiInterface* midiHandle, uint16_t size)
 
 void midi_errorUartHandler(MidiInterface* midiHandle)
 {
+	__HAL_UART_CLEAR_PEFLAG(midiHandle->uartHandle);
+	__HAL_UART_CLEAR_OREFLAG(midiHandle->uartHandle);
+	__HAL_UART_CLEAR_NEFLAG(midiHandle->uartHandle);
+	__HAL_UART_CLEAR_FEFLAG(midiHandle->uartHandle);
 	// Once the error has been handled, restart the MIDI interface
 	midi_begin(midiHandle);
 	return;
@@ -1270,7 +1277,7 @@ void midi_Send(	MidiInterface *midiHandle, MidiDataType type,
 		if (numDataBytes == 2)
 		{
 			midiHandle->txQueue[midiHandle->txQueueIndex] = data1;
-			midiHandle->txQueue[midiHandle->txQueueIndex] = data2;
+			midiHandle->txQueue[midiHandle->txQueueIndex + 1] = data2;
 			midiHandle->txQueueIndex += 2;
 		}
 		midiHandle->txDataPending = TRUE;
@@ -1461,12 +1468,14 @@ void midi_sendPacket(MidiInterface* midiHandle)
 		{
 			return;
 		}
+		midiHandle->txState = MidiReady;
 	}
 #ifdef USE_USB_MIDI
 	else if(midiHandle->deviceType == UsbMidi)
 	{
 		{
 			tud_midi_stream_write(0, midiHandle->txBuf, numBytes);
+			midiHandle->txState = MidiReady;
 		}
 	}
 #endif
@@ -1474,7 +1483,6 @@ void midi_sendPacket(MidiInterface* midiHandle)
 	// Reset the buffer index to indicate that they are empty
 	midiHandle->txQueueIndex = 0;
 	midiHandle->txBufIndex = 0;
-	midiHandle->txState = MidiReady;
 	return;
 }
 
