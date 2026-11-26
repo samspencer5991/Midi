@@ -34,6 +34,52 @@ uint8_t midi_InputFilter(MidiInterface *midiHandle, MidiChannel inChannel);
 uint8_t midi_ParseInput(MidiInterface* midiHandle);
 void midi_ResetInput(MidiInterface* midiHandle);
 void midi_LaunchCallback(MidiInterface* midiHandle);
+
+// Short critical section used around the transmit queue and transmit state.
+// The queue is appended to from the main loop and from timer interrupts (MIDI clock), and
+// flushed from the UART transmit complete interrupt, so each access must be atomic.
+static inline uint32_t midi_enterCritical(void)
+{
+	uint32_t primask = __get_PRIMASK();
+	__disable_irq();
+	return primask;
+}
+
+static inline void midi_exitCritical(uint32_t primask)
+{
+	__set_PRIMASK(primask);
+}
+
+// A transmission is in progress if the library says so, or if the UART itself is still
+// sending. The second check matters because txState can be set by application code, and
+// txBuf must never be rewritten while the UART is transmitting from it.
+static uint8_t midi_txBusy(MidiInterface *midiHandle)
+{
+	if(midiHandle->txState == MidiBusy)
+	{
+		return TRUE;
+	}
+	if(midiHandle->deviceType == UartMidi && midiHandle->uartHandle != NULL
+			&& midiHandle->uartHandle->gState != HAL_UART_STATE_READY)
+	{
+		return TRUE;
+	}
+	return FALSE;
+}
+
+// Start (or restart) reception to idle over DMA.
+// The DMA half transfer interrupt is disabled: it reports data while reception is still
+// running, so the receive handler could not restart reception and the same bytes were
+// then reported again by the transfer complete event.
+static HAL_StatusTypeDef midi_startUartRx(MidiInterface *midiHandle)
+{
+	HAL_StatusTypeDef status = HAL_UARTEx_ReceiveToIdle_DMA(midiHandle->uartHandle, midiHandle->rxRawBuf, MIDI_RAW_RX_BUF_SIZE);
+	if(status == HAL_OK && midiHandle->uartHandle->hdmarx != NULL)
+	{
+		__HAL_DMA_DISABLE_IT(midiHandle->uartHandle->hdmarx, DMA_IT_HT);
+	}
+	return status;
+}
 unsigned midi_getSysExSize();
 
 // -------------------- Clock -------------------- //
@@ -319,7 +365,7 @@ MidiErrorState midi_begin(MidiInterface* midiHandle)
 			//while(HAL_UART_GetState(midiHandle->uartHandle) != HAL_UART_STATE_READY);
 			HAL_UART_DeInit(midiHandle->uartHandle);
         	HAL_UART_Init(midiHandle->uartHandle);
-			if(HAL_UARTEx_ReceiveToIdle_DMA(midiHandle->uartHandle, midiHandle->rxRawBuf, MIDI_RAW_RX_BUF_SIZE))
+			if(midi_startUartRx(midiHandle) != HAL_OK)
 			//if(HAL_UART_Receive_IT(midiHandle->uartHandle, midiHandle->rxRawBuf, STATUS_BYTE_NUM) != HAL_OK)
 			{
 				return MidiHalError;
@@ -1117,14 +1163,11 @@ void midi_rxUartHandler(MidiInterface* midiHandle, uint16_t size)
 	{
 		midi_ringBufferPut(&midiHandle->rxBuf, midiHandle->rxRawBuf[i]);
 	}
-	
-	// Prepare to read the next bytes
-	if(HAL_UARTEx_ReceiveToIdle_DMA(midiHandle->uartHandle, midiHandle->rxRawBuf, MIDI_RAW_RX_BUF_SIZE))
-	//if(HAL_UART_Receive_IT(midiHandle->uartHandle, midiHandle->rxRawBuf, 1) != HAL_OK)
-	{
-		HAL_Delay(1);
-		return;
-	}
+
+	// Prepare to read the next bytes.
+	// There is no delay or retry on failure: this runs inside the UART interrupt, where
+	// HAL_Delay() can never return because the tick interrupt cannot run.
+	midi_startUartRx(midiHandle);
 	return;
 }
 
@@ -1257,61 +1300,53 @@ void midi_Send(	MidiInterface *midiHandle, MidiDataType type,
 		status = midi_getStatus(type, channel);
 	}
 
-	// Find out how many date bytes need to be transfered for the given message type
-	uint8_t numDataBytes =  midi_numDataBytesForMessage(status);
-	// If a transmission is already in process, queue the data up in the txBuf
-	if(midiHandle->txState == MidiBusy)
+	// Find out how many date bytes need to be transfered for the given message type.
+	// Only fixed length messages (0, 1 or 2 data bytes) are sent here. SysEx (-1) and invalid
+	// status bytes (-2) are rejected: held in a uint8_t they became 255 and 254 data bytes.
+	int numDataBytes = midi_numDataBytesForMessage(status);
+	if(numDataBytes < 0 || numDataBytes > 2)
 	{
-		if(midiHandle->txQueueIndex == MIDI_TX_QUEUE_SIZE - 1)
+		return;
+	}
+	uint8_t packet[3] = {status, data1, data2};
+	uint16_t numBytes = numDataBytes + 1;
+
+	uint32_t irqState = midi_enterCritical();
+	// If a transmission is already in process, queue the data up in the txQueue
+	if(midi_txBusy(midiHandle))
+	{
+		// Drop the message if the whole of it does not fit in the queue
+		if((midiHandle->txQueueIndex + numBytes) <= MIDI_TX_QUEUE_SIZE)
 		{
-			return;
+			memcpy(&midiHandle->txQueue[midiHandle->txQueueIndex], packet, numBytes);
+			midiHandle->txQueueIndex += numBytes;
+			midiHandle->txDataPending = TRUE;
 		}
-		// The status byte is always required for every message
-		midiHandle->txQueue[midiHandle->txQueueIndex] = status;
-		midiHandle->txQueueIndex++;
-		if(numDataBytes == 1)
-		{
-			midiHandle->txQueue[midiHandle->txQueueIndex] = data1;
-			midiHandle->txQueueIndex++;
-		}
-		if (numDataBytes == 2)
-		{
-			midiHandle->txQueue[midiHandle->txQueueIndex] = data1;
-			midiHandle->txQueue[midiHandle->txQueueIndex + 1] = data2;
-			midiHandle->txQueueIndex += 2;
-		}
-		midiHandle->txDataPending = TRUE;
+		midi_exitCritical(irqState);
+		return;
 	}
 
 	// If no transmissions are currently taking place, load the data directly into the transmit buffer
-	else
+	if(midiHandle->deviceType == UartMidi)
 	{
-		// Load data into the buffer
-		// The status byte is always required for every message
-		midiHandle->txBuf[0] = status;
-		if(numDataBytes == 1)
+		memcpy(midiHandle->txBuf, packet, numBytes);
+		// Lock the buffer transfer state until the transmit complete callback
+		midiHandle->txState = MidiBusy;
+		if(HAL_UART_Transmit_IT(midiHandle->uartHandle, midiHandle->txBuf, numBytes) != HAL_OK)
 		{
-			midiHandle->txBuf[1] = data1;
+			// The transfer did not start, so no transmit complete callback will release the state
+			midiHandle->txState = MidiReady;
 		}
-		else if (numDataBytes == 2)
-		{
-			midiHandle->txBuf[1] = data1;
-			midiHandle->txBuf[2] = data2;
-		}
-		if(midiHandle->deviceType == UartMidi)
-		{
-			// Lock the buffer transfer state
-			midiHandle->txState = MidiBusy;
-			HAL_UART_Transmit_IT(midiHandle->uartHandle, midiHandle->txBuf, numDataBytes + 1);
-
-		}
-#ifdef USE_USB_MIDI
-		else if(midiHandle->deviceType == UsbMidi)
-		{
-				tud_midi_stream_write(0, midiHandle->txBuf, numDataBytes + 1);
-		}
-#endif
+		midi_exitCritical(irqState);
+		return;
 	}
+	midi_exitCritical(irqState);
+#ifdef USE_USB_MIDI
+	if(midiHandle->deviceType == UsbMidi)
+	{
+		tud_midi_stream_write(0, packet, numBytes);
+	}
+#endif
 
 	//TODO: check handling for sysex
 	// other messages
@@ -1320,75 +1355,64 @@ void midi_Send(	MidiInterface *midiHandle, MidiDataType type,
 
 void midi_SendSysEx(	MidiInterface *midiHandle, uint8_t* data, uint16_t len, uint32_t sysExId)
 {
-	// If a transmission is already in process, queue the data up in the txBuf
-	if(midiHandle->txState == MidiBusy)
+	if(midiHandle == NULL)
 	{
-		// Check if the SysEx message is too long to fit into the queue
-		if((len + midiHandle->txQueueIndex) > MIDI_TX_QUEUE_SIZE - 1)
+		return;
+	}
+	// Complete message: SysEx start, 3 ID bytes, the data, SysEx end
+	uint32_t numBytes = (uint32_t)len + 5;
+	// Check if the SysEx message is too long to fit into the transmit buffer or the queue
+	if(numBytes > MIDI_TX_BUF_SIZE || numBytes > MIDI_TX_QUEUE_SIZE)
+	{
+		return;
+	}
+
+	uint32_t irqState = midi_enterCritical();
+	// If a transmission is already in process, queue the data up in the txQueue.
+	// If no transmissions are currently taking place, load the data directly into the transmit buffer.
+	uint8_t queued = midi_txBusy(midiHandle);
+	uint8_t *dest = midiHandle->txBuf;
+	if(queued)
+	{
+		// Drop the message if the whole of it does not fit in the queue
+		if((midiHandle->txQueueIndex + numBytes) > MIDI_TX_QUEUE_SIZE)
 		{
+			midi_exitCritical(irqState);
 			return;
 		}
-		// Populate the SysEx structure for the message
-		midiHandle->txQueue[midiHandle->txQueueIndex] = SystemExclusive;
-		midiHandle->txQueueIndex++;
-		midiHandle->txQueue[midiHandle->txQueueIndex] = (sysExId >> 16) & 0xff;
-		midiHandle->txQueueIndex++;
-		midiHandle->txQueue[midiHandle->txQueueIndex] = (sysExId >> 8) & 0xff;
-		midiHandle->txQueueIndex++;
-		midiHandle->txQueue[midiHandle->txQueueIndex] = sysExId & 0xff;
-		midiHandle->txQueueIndex++;
+		dest = &midiHandle->txQueue[midiHandle->txQueueIndex];
+	}
 
-		// Populate the message data
-		for(int i=0; i<len; i++)
-		{
-			midiHandle->txQueue[midiHandle->txQueueIndex] = data[i];
-			midiHandle->txQueueIndex++;
-		}
-		midiHandle->txQueue[midiHandle->txQueueIndex] = SystemExclusiveEnd;
-		midiHandle->txQueueIndex++;
+	// Populate the SysEx structure for the message
+	dest[0] = SystemExclusive;
+	dest[1] = (sysExId >> 16) & 0xff;
+	dest[2] = (sysExId >> 8) & 0xff;
+	dest[3] = sysExId & 0xff;
+	// Populate the message data
+	for(uint16_t i=0; i<len; i++)
+	{
+		dest[i+4] = data[i];
+	}
+	dest[len+4] = SystemExclusiveEnd;
+
+	if(queued)
+	{
+		midiHandle->txQueueIndex += numBytes;
 		midiHandle->txDataPending = TRUE;
 	}
-
-
-	// If no transmissions are currently taking place, load the data directly into the transmit buffer
-	else
+	else if(midiHandle->deviceType == UartMidi)
 	{
-		// Populate the SysEx structure for the message
-		midiHandle->txBuf[0] = SystemExclusive;
-		midiHandle->txBuf[1] = (sysExId >> 16) & 0xff;
-		midiHandle->txBuf[2] = (sysExId >> 8) & 0xff;
-		midiHandle->txBuf[3] = sysExId & 0xff;
-
-		// Populate the message data
-		for(int i=0; i<len; i++)
+		// Lock the buffer transfer state until the transmit complete callback
+		midiHandle->txState = MidiBusy;
+		if(HAL_UART_Transmit_IT(midiHandle->uartHandle, midiHandle->txBuf, numBytes) != HAL_OK)
 		{
-			midiHandle->txBuf[i+4] = data[i];
+			// The transfer did not start, so no transmit complete callback will release the state
+			midiHandle->txState = MidiReady;
 		}
-		midiHandle->txBuf[len+4] = SystemExclusiveEnd;
-		if(midiHandle->deviceType == UartMidi)
-		{
-			// Lock the buffer transfer state
-			midiHandle->txState = MidiBusy;
-			if(HAL_UART_Transmit_IT(midiHandle->uartHandle, midiHandle->txBuf, len+5) != HAL_OK)
-			{
-				return;
-			}
-			return;
-		}
-#ifdef USE_USB_MIDI
-		if(midiHandle->deviceType == UsbMidi)
-		{
-			// todo if(CDC_CheckTxReady())
-			{
-				//tud_midi_stream_write(0, midiHandle->txBuf, 3);
-				return;
-			}
-		}
-#endif
 	}
+	midi_exitCritical(irqState);
 
-	//TODO: check handling for sysex
-	// other messages
+	//TODO: check handling for sysex over USB
 	return;
 }
 
@@ -1439,50 +1463,61 @@ int midi_numDataBytesForMessage(MidiStatusByte status)
 
 void midi_sendPacket(MidiInterface* midiHandle)
 {
-	// Because this may be called even though there is no new queued data, check if new data is available
-	if(midiHandle->txQueueIndex == 0 || midiHandle == NULL)
+	if(midiHandle == NULL)
 	{
 		return;
 	}
 
-	// Check if a transmission is already in progress.
+	uint32_t irqState = midi_enterCritical();
+	// Because this may be called even though there is no new queued data, check if new data is available.
+	// Also check if a transmission is already in progress.
 	// If it is, no action needs to be taken as the tx complete call back will start another transfer.
-	if(midiHandle->txState == MidiBusy)
+	if(midiHandle->txQueueIndex == 0 || midi_txBusy(midiHandle))
 	{
+		midi_exitCritical(irqState);
 		return;
 	}
 
-	// Set the state to busy to avoid interrupts
-	midiHandle->txState = MidiBusy;
-	// Find out how many bytes exist in the txBuf
-	uint8_t numBytes = midiHandle->txQueueIndex;
-	// If no transfer is taking place, copy a packet into the txPacketBuf, and begin the transfer
+	// Find out how many bytes exist in the txQueue
+	uint16_t numBytes = midiHandle->txQueueIndex;
+	if(numBytes > MIDI_TX_BUF_SIZE)
+	{
+		numBytes = MIDI_TX_BUF_SIZE;
+	}
+	// No transfer is taking place, so copy the queue into the txBuf and begin the transfer
 	memcpy(midiHandle->txBuf, midiHandle->txQueue, numBytes);
-	// Reset the queue index
-	midiHandle->txQueueIndex = 0;
-
 
 	if(midiHandle->deviceType == UartMidi)
 	{
-		if(HAL_UART_Transmit_IT(midiHandle->uartHandle, midiHandle->txBuf, numBytes) != HAL_OK)
+		// The state stays busy until the transmit complete callback (midi_txUartHandler):
+		// the UART sends from txBuf, so txBuf must not be reloaded before then.
+		midiHandle->txState = MidiBusy;
+		if(HAL_UART_Transmit_IT(midiHandle->uartHandle, midiHandle->txBuf, numBytes) == HAL_OK)
 		{
-			return;
+			// Reset the buffer index to indicate that they are empty
+			midiHandle->txQueueIndex = 0;
+			midiHandle->txBufIndex = 0;
 		}
-		midiHandle->txState = MidiReady;
-	}
-#ifdef USE_USB_MIDI
-	else if(midiHandle->deviceType == UsbMidi)
-	{
+		else
 		{
-			tud_midi_stream_write(0, midiHandle->txBuf, numBytes);
+			// The transfer did not start. Keep the queue so the next call can retry.
 			midiHandle->txState = MidiReady;
 		}
+		midi_exitCritical(irqState);
+		return;
 	}
-#endif
 
 	// Reset the buffer index to indicate that they are empty
 	midiHandle->txQueueIndex = 0;
 	midiHandle->txBufIndex = 0;
+	midi_exitCritical(irqState);
+#ifdef USE_USB_MIDI
+	if(midiHandle->deviceType == UsbMidi)
+	{
+		tud_midi_stream_write(0, midiHandle->txBuf, numBytes);
+		midiHandle->txState = MidiReady;
+	}
+#endif
 	return;
 }
 
