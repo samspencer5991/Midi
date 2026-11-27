@@ -25,6 +25,8 @@
 uint32_t sysExId = 0;
 MidiChannel midiInChannel;	// MIDI in channel is set to omni by default
 uint8_t numMidiInterfaces = 0;
+// Optional application filter: returns TRUE to keep a received SysEx message off the thru outputs
+static uint8_t (*mSysExThruFilter)(void *midiHandle) = NULL;
 
 /*	PRIVATE FUNCTION PROTOTYPES			*/
 /* MIDI DATA PFP*/
@@ -722,6 +724,20 @@ void midi_Read(MidiInterface *midiHandle)
 	{
 		midi_LaunchCallback(midiHandle);
 	}
+	// SysEx is forwarded whole, as received (F0 ... F7). Incomplete messages are not forwarded,
+	// and the application filter can keep its own frames (such as Device Link) off thru.
+	uint8_t isSysEx = (midiHandle->message.type == SystemExclusive);
+	uint16_t sysExLen = midiHandle->message.length;
+	if(isSysEx)
+	{
+		if(sysExLen < 2 || sysExLen > MIDI_MAX_SYSEX_SIZE
+				|| midiHandle->message.sysexArray[0] != SystemExclusive
+				|| midiHandle->message.sysexArray[sysExLen - 1] != SystemExclusiveEnd
+				|| (mSysExThruFilter != NULL && mSysExThruFilter(midiHandle)))
+		{
+			return;
+		}
+	}
 	// Thru handling
 	for(int i=0; i<numMidiInterfaces; i++)
 	{
@@ -729,11 +745,26 @@ void midi_Read(MidiInterface *midiHandle)
 		if( midiHandle->thruHandles[i] != NULL && midiHandle->thruHandles[i]->active
 				&& midiHandle->thruHandles[i]->direction != MidiInOnly)
 		{
-			midi_Send(	midiHandle->thruHandles[i], midiHandle->message.type, midiHandle->message.data1,
-							midiHandle->message.data2, midiHandle->message.channel);
-			//midiHandle->thruHandles[i]->txQueueIndex = 0;
+			if(isSysEx)
+			{
+				midi_SendSysExRaw(midiHandle->thruHandles[i], midiHandle->message.sysexArray, sysExLen);
+			}
+			else
+			{
+				midi_Send(	midiHandle->thruHandles[i], midiHandle->message.type, midiHandle->message.data1,
+								midiHandle->message.data2, midiHandle->message.channel);
+			}
 		}
 	}
+}
+
+/**
+  * @brief	Sets the filter that decides which received SysEx messages are kept off the thru outputs
+  * @param	Function returning TRUE to block the message in midiHandle->message, or NULL for no filter
+  */
+void midi_setSysExThruFilter(uint8_t (*fptr)(void *midiHandle))
+{
+	mSysExThruFilter = fptr;
 }
 
 /*
@@ -1414,6 +1445,53 @@ void midi_SendSysEx(	MidiInterface *midiHandle, uint8_t* data, uint16_t len, uin
 
 	//TODO: check handling for sysex over USB
 	return;
+}
+
+/**
+  * @brief	Sends a complete SysEx message exactly as given (F0 ... F7). Used for thru.
+  * @param	Interface, message bytes including F0 and F7, number of bytes
+  */
+void midi_SendSysExRaw(MidiInterface *midiHandle, const uint8_t *data, uint16_t len)
+{
+	if(midiHandle == NULL || data == NULL || len < 2 || len > MIDI_TX_BUF_SIZE || len > MIDI_TX_QUEUE_SIZE)
+	{
+		return;
+	}
+#ifdef USE_USB_MIDI
+	if(midiHandle->deviceType == UsbMidi)
+	{
+		tud_midi_stream_write(0, data, len);
+		return;
+	}
+#endif
+	if(midiHandle->deviceType != UartMidi)
+	{
+		return;
+	}
+
+	uint32_t irqState = midi_enterCritical();
+	if(midi_txBusy(midiHandle))
+	{
+		// Drop the message if the whole of it does not fit in the queue
+		if((midiHandle->txQueueIndex + len) <= MIDI_TX_QUEUE_SIZE)
+		{
+			memcpy(&midiHandle->txQueue[midiHandle->txQueueIndex], data, len);
+			midiHandle->txQueueIndex += len;
+			midiHandle->txDataPending = TRUE;
+		}
+	}
+	else
+	{
+		memcpy(midiHandle->txBuf, data, len);
+		// Lock the buffer transfer state until the transmit complete callback
+		midiHandle->txState = MidiBusy;
+		if(HAL_UART_Transmit_IT(midiHandle->uartHandle, midiHandle->txBuf, len) != HAL_OK)
+		{
+			// The transfer did not start, so no transmit complete callback will release the state
+			midiHandle->txState = MidiReady;
+		}
+	}
+	midi_exitCritical(irqState);
 }
 
 /**

@@ -344,7 +344,9 @@ void sendTimeCodeQuarterFrame(DataByte  inData);
 void midi_Send(MidiInterface *midiHandle, MidiDataType type, MidiDataByte data1,
                MidiDataByte data2, MidiChannel channel);
 void midi_SendSysEx(MidiInterface *midiHandle, uint8_t *data, uint16_t len, uint32_t sysExId);
+void midi_SendSysExRaw(MidiInterface *midiHandle, const uint8_t *data, uint16_t len);
 void midi_sendPacket(MidiInterface *midiHandle);
+void midi_setSysExThruFilter(uint8_t (*fptr)(void *midiHandle));
 
 void           midi_Read(MidiInterface *midiHandle);
 MidiErrorState midi_readCustom(MidiInterface *midiHandle, uint8_t *buf, uint16_t *numCopiedBytes);
