@@ -878,6 +878,14 @@ uint8_t midi_ParseInput(MidiInterface* midiHandle)
 	if (extracted == Undefined)
 		midi_ParseInput(midiHandle);
 
+	// A status byte ends an unfinished message, so a damaged message cannot swallow the ones after it.
+	// Exceptions: real time bytes, and the F7 that closes a SysEx
+	if (midiHandle->pendingMessageIndex != 0 && extracted >= 0x80 && extracted < Clock
+			&& !(extracted == SystemExclusiveEnd && midiHandle->pendingMessage[0] == SystemExclusive))
+	{
+		midi_ResetInput(midiHandle);
+	}
+
 	if (midiHandle->pendingMessageIndex == 0)
 	{
 		// Start a new pending message
@@ -928,8 +936,13 @@ uint8_t midi_ParseInput(MidiInterface* midiHandle)
 					midiHandle->pendingNumData = 3;
 					break;
 
-			case SystemExclusive:
+			// No SysEx is open, so there is nothing to end
 			case SystemExclusiveEnd:
+					midi_ResetInput(midiHandle);
+					return false;
+					break;
+
+			case SystemExclusive:
 					// The message can be any length
 					// between 3 and MIDI_MAX_SYSEX_SIZE bytes
 					midiHandle->pendingNumData = MIDI_MAX_SYSEX_SIZE;
